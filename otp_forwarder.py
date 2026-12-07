@@ -7,7 +7,6 @@ import re
 from datetime import datetime, timedelta, timezone
 import aiohttp
 import phonenumbers
-from phonenumbers import geocoder
 
 try:
     from dotenv import load_dotenv
@@ -31,15 +30,27 @@ MAX_AGE_MIN = int(os.getenv("FORWARDER_MAX_AGE_MIN", "30"))
 SEEN_FILE = os.getenv("FORWARDER_SEEN_FILE", "forwarder_seen.json")
 
 
+def clean_env_json(raw: str) -> str:
+    if not raw:
+        return ""
+    s = raw.strip()
+    if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+        s = s[1:-1].strip()
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\r\n\t]+", " ", s)
+    return s
+
+
 def load_panels() -> list[dict]:
     panels: list[dict] = []
 
-    raw_json = os.getenv("PANELS_JSON", "").strip()
+    raw_json = clean_env_json(os.getenv("PANELS_JSON", ""))
     if raw_json:
         try:
             arr = json.loads(raw_json)
             if isinstance(arr, list):
                 for idx, item in enumerate(arr, 1):
+                    if not isinstance(item, dict):
+                        continue
                     url = str(item.get("url") or item.get("base_url") or "").strip().rstrip("/")
                     key = str(item.get("key") or item.get("api_key") or "").strip()
                     name = str(item.get("name") or f"Panel-{idx}").strip()
@@ -91,67 +102,72 @@ def iso_to_flag(iso: str) -> str:
 
 
 def detect_country_info(raw_number: str) -> tuple[str, str, str]:
+    """ফিরে দেয়: (flag, iso_code, country_code)"""
     dg = digits_only(raw_number)
     if not dg:
-        return "🌍", "", ""
+        return "🌍", "UN", ""
     try:
         parsed = phonenumbers.parse("+" + dg)
         iso = (
             phonenumbers.region_code_for_number(parsed)
             or phonenumbers.region_code_for_country_code(parsed.country_code)
-            or ""
+            or "UN"
         )
         flg = iso_to_flag(iso)
         cc = str(parsed.country_code or "")
         return flg, iso.upper(), cc
     except Exception:
-        return "🌍", "", dg[:3]
+        return "🌍", "UN", dg[:3]
 
 
-def detect_lang_short(text: str, iso_hint: str = "") -> str:
+def detect_language_name(text: str, iso_hint: str = "") -> str:
+    """মেসেজের ভাষা অনুযায়ী সুন্দর নাম (যেমন: Bengali, English, Arabic) বের করে।"""
     t = text or ""
     if re.search(r"[\u0980-\u09FF]", t):
-        return "BN"
+        return "Bengali"
     if re.search(r"[\u0600-\u06FF]", t):
-        return "AR"
+        return "Arabic"
     if re.search(r"[\u0900-\u097F]", t):
-        return "HI"
+        return "Hindi"
     if re.search(r"[\u0400-\u04FF]", t):
-        return "RU"
+        return "Russian"
     if re.search(r"[\u4E00-\u9FFF]", t):
-        return "ZH"
+        return "Chinese"
 
     low = f" {t.lower()} "
     if any(w in low for w in (" código ", " verificación ", " tu código ")):
-        return "ES"
+        return "Spanish"
     if any(w in low for w in (" code ", " votre code ", " vérification ")):
-        return "FR"
+        return "French"
     if any(w in low for w in (" seu código ", " confirmação ")):
-        return "PT"
+        return "Portuguese"
     if any(w in low for w in (" kod ", " doğrulama ")):
-        return "TR"
+        return "Turkish"
     if any(w in low for w in (" kode ", " verifikasi ")):
-        return "ID"
+        return "Indonesian"
     if re.search(r"[A-Za-z]", t):
-        return "EN"
+        return "English"
 
-    lang_map = {
-        "BD": "BN",
-        "SA": "AR", "AE": "AR", "EG": "AR", "SD": "AR", "IQ": "AR", "JO": "AR", "KW": "AR", "QA": "AR",
-        "IN": "HI",
-        "RU": "RU",
-        "UA": "UK",
-        "CN": "ZH", "TW": "ZH",
-        "ID": "ID",
-        "TR": "TR",
-        "BR": "PT", "PT": "PT",
-        "FR": "FR",
-        "ES": "ES", "MX": "ES",
+    lang_by_iso = {
+        "BD": "Bengali",
+        "NP": "Nepali",
+        "SA": "Arabic", "AE": "Arabic", "EG": "Arabic",
+        "SD": "Arabic", "IQ": "Arabic", "JO": "Arabic",
+        "IN": "Hindi",
+        "RU": "Russian",
+        "UA": "Ukrainian",
+        "CN": "Chinese",
+        "ID": "Indonesian",
+        "TR": "Turkish",
+        "BR": "Portuguese", "PT": "Portuguese",
+        "FR": "French",
+        "ES": "Spanish",
     }
-    return lang_map.get((iso_hint or "").upper(), "EN")
+    return lang_by_iso.get((iso_hint or "").upper(), "English")
 
 
 def extract_otp_only(text: str, phone_digits: str = "") -> str:
+    """শুধু OTP কোড বের করে।"""
     for m in re.finditer(r"(?<!\d)(\d{3}[- ]\d{3}|\d{4,8})(?!\d)", text or ""):
         clean_code = digits_only(m.group(1))
         if not clean_code:
@@ -162,12 +178,12 @@ def extract_otp_only(text: str, phone_digits: str = "") -> str:
     return ""
 
 
-def extract_prefix_box_value(digits: str, cc: str) -> str:
+def extract_prefix_value(digits: str, cc: str) -> str:
     if not digits:
         return "-"
     if cc and digits.startswith(cc) and len(digits) > len(cc) + 2:
         return digits[: len(cc) + 3]
-    return digits[:5]
+    return digits[:6]
 
 
 def age_in_minutes(received_at: str) -> float:
@@ -193,31 +209,44 @@ def build_fingerprint(panel_name: str, msg: dict) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def build_card_text(flg: str, lang_short: str, display_num: str, otp_code: str, prefix_val: str) -> str:
+def build_card_text(
+    flg: str,
+    iso_code: str,
+    lang_name: str,
+    display_num: str,
+    otp_code: str,
+    prefix_val: str,
+) -> str:
     return (
-        f"{flg} <b>{lang_short}</b>  |  <code>{display_num}</code>\n"
-        f"🔑 <code>{otp_code}</code>\n\n"
-        f"<code>┌────────────────────┐</code>\n"
-        f"<code>│ Prefix: {prefix_val:<10} │</code>\n"
-        f"<code>└────────────────────┘</code>\n"
-        f"<code>┌─────────┐ ┌────────┐</code>\n"
-        f"<code>│ Channel │ │ NumBot │</code>\n"
-        f"<code>└─────────┘ └────────┘</code>"
+        f"{flg} <b>#{iso_code}</b>  |  <code>{display_num}</code>\n"
+        f"🔊 <b>{lang_name}</b>\n"
+        f"<blockquote>🔑 <code>{otp_code}</code></blockquote>\n"
+        f"<blockquote>#️⃣ <b>Prefix:</b> <code>{prefix_val}</code></blockquote>"
     )
 
 
-def build_reply_markup() -> dict | None:
-    buttons = []
+def build_reply_markup(otp_code: str) -> dict | None:
+    keyboard = []
+    if otp_code:
+        keyboard.append([{
+            "text": f"🔑 {otp_code}",
+            "copy_text": {"text": otp_code},
+        }])
+
+    link_row = []
     if CHANNEL_URL.startswith(("https://", "http://")):
-        buttons.append({"text": "📢 Channel", "url": CHANNEL_URL})
+        link_row.append({"text": "✨ Channel", "url": CHANNEL_URL})
     if NUMBER_BOT_URL.startswith(("https://", "http://")):
-        buttons.append({"text": "🤖 Number Bot", "url": NUMBER_BOT_URL})
-    if not buttons:
+        link_row.append({"text": "🚀 Bot Link", "url": NUMBER_BOT_URL})
+    if link_row:
+        keyboard.append(link_row)
+
+    if not keyboard:
         return None
-    return {"inline_keyboard": [buttons]}
+    return {"inline_keyboard": keyboard}
 
 
-async def send_telegram_otp(session: aiohttp.ClientSession, chat_id: str, text: str) -> bool:
+async def send_telegram_otp(session: aiohttp.ClientSession, chat_id: str, text: str, otp_code: str) -> bool:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": chat_id,
@@ -225,7 +254,7 @@ async def send_telegram_otp(session: aiohttp.ClientSession, chat_id: str, text: 
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    markup = build_reply_markup()
+    markup = build_reply_markup(otp_code)
     if markup:
         payload["reply_markup"] = markup
 
@@ -234,6 +263,18 @@ async def send_telegram_otp(session: aiohttp.ClientSession, chat_id: str, text: 
             data = await resp.json(content_type=None)
             if resp.status == 200 and data.get("ok"):
                 return True
+            # পুরনো Telegram API/ক্লায়েন্টে copy_text সাপোর্ট না করলে সাধারণ বাটন দিয়ে fallback করবে
+            if "copy_text" in str(data):
+                fallback_rows = []
+                if CHANNEL_URL.startswith(("https://", "http://")):
+                    fallback_rows.append({"text": "✨ Channel", "url": CHANNEL_URL})
+                if NUMBER_BOT_URL.startswith(("https://", "http://")):
+                    fallback_rows.append({"text": "🚀 Bot Link", "url": NUMBER_BOT_URL})
+                payload["reply_markup"] = {"inline_keyboard": [fallback_rows]} if fallback_rows else None
+                async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=20)) as resp2:
+                    data2 = await resp2.json(content_type=None)
+                    if resp2.status == 200 and data2.get("ok"):
+                        return True
             log.warning("Telegram sendMessage error (%s): %s", resp.status, data)
             return False
     except Exception as e:
@@ -309,12 +350,12 @@ async def poll_single_panel(
                     continue
 
                 flg, iso_code, cc = detect_country_info(dg)
-                lang_short = detect_lang_short(body_text, iso_code)
-                prefix_val = extract_prefix_box_value(dg, cc)
+                lang_name = detect_language_name(body_text, iso_code)
+                prefix_val = extract_prefix_value(dg, cc)
                 display_num = f"+{dg}" if dg else (raw_num or "Unknown")
 
-                card = build_card_text(flg, lang_short, display_num, otp_code, prefix_val)
-                ok = await send_telegram_otp(session, chat_id, card)
+                card = build_card_text(flg, iso_code, lang_name, display_num, otp_code, prefix_val)
+                ok = await send_telegram_otp(session, chat_id, card, otp_code)
                 if ok:
                     forwarded += 1
                     async with lock:
