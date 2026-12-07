@@ -102,7 +102,6 @@ def iso_to_flag(iso: str) -> str:
 
 
 def detect_country_info(raw_number: str) -> tuple[str, str, str]:
-    """ফিরে দেয়: (flag, iso_code, country_code)"""
     dg = digits_only(raw_number)
     if not dg:
         return "🌍", "UN", ""
@@ -120,8 +119,45 @@ def detect_country_info(raw_number: str) -> tuple[str, str, str]:
         return "🌍", "UN", dg[:3]
 
 
+def detect_service_logo(text: str, msg: dict | None = None) -> str:
+    """মেসেজ বা প্যানেল ডাটা থেকে সার্ভিস অটো ডিটেক্ট করে উপযুক্ত লোগো/ইমোজি দেয়।"""
+    extra_parts = [text or ""]
+    if isinstance(msg, dict):
+        for k in ("service", "app", "sender", "from", "source"):
+            v = msg.get(k)
+            if v:
+                extra_parts.append(str(v))
+    low = " ".join(extra_parts).lower()
+
+    service_rules: list[tuple[tuple[str, ...], str]] = [
+        (("whatsapp", "wa business", "wa "), "💬"),
+        (("telegram", "tg "), "✈️"),
+        (("google", "gmail", "youtube"), "🔵"),
+        (("facebook", "fb ", "meta"), "📘"),
+        (("instagram", "insta", "ig "), "📸"),
+        (("tiktok",), "🎵"),
+        (("twitter", "x.com"), "🐦"),
+        (("amazon",), "📦"),
+        (("netflix",), "🎬"),
+        (("uber",), "🚗"),
+        (("paypal",), "💳"),
+        (("microsoft", "outlook", "hotmail"), "🪟"),
+        (("apple", "icloud"), "🍎"),
+        (("steam",), "🎮"),
+        (("discord",), "👾"),
+        (("imo",), "📞"),
+        (("viber",), "💜"),
+        (("snapchat",), "👻"),
+        (("linkedin",), "💼"),
+    ]
+
+    for keywords, logo in service_rules:
+        if any(kw in low for kw in keywords):
+            return logo
+    return "📩"
+
+
 def detect_language_name(text: str, iso_hint: str = "") -> str:
-    """মেসেজের ভাষা অনুযায়ী সুন্দর নাম (যেমন: Bengali, English, Arabic) বের করে।"""
     t = text or ""
     if re.search(r"[\u0980-\u09FF]", t):
         return "Bengali"
@@ -167,23 +203,35 @@ def detect_language_name(text: str, iso_hint: str = "") -> str:
 
 
 def extract_otp_only(text: str, phone_digits: str = "") -> str:
-    """শুধু OTP কোড বের করে।"""
     for m in re.finditer(r"(?<!\d)(\d{3}[- ]\d{3}|\d{4,8})(?!\d)", text or ""):
-        clean_code = digits_only(m.group(1))
+        raw_code = m.group(1)
+        clean_code = digits_only(raw_code)
         if not clean_code:
             continue
         if phone_digits and (clean_code == phone_digits or clean_code in phone_digits):
             continue
-        return clean_code
+        return raw_code.strip()
     return ""
+
+
+def mask_number_last3(dg: str, raw_number: str) -> str:
+    if len(dg) >= 7:
+        head = dg[:4]
+        tail = dg[-3:]
+        return f"+{head}***{tail}"
+    if len(dg) >= 4:
+        return f"+{dg[:2]}***{dg[-3:]}"
+    if dg:
+        return f"+{dg}"
+    return raw_number or "Unknown"
 
 
 def extract_prefix_value(digits: str, cc: str) -> str:
     if not digits:
         return "-"
     if cc and digits.startswith(cc) and len(digits) > len(cc) + 2:
-        return digits[: len(cc) + 3]
-    return digits[:6]
+        return digits[: len(cc) + 4]
+    return digits[:7]
 
 
 def age_in_minutes(received_at: str) -> float:
@@ -209,27 +257,33 @@ def build_fingerprint(panel_name: str, msg: dict) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
+def escape_html(s: str) -> str:
+    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def build_card_text(
     flg: str,
     iso_code: str,
+    svc_logo: str,
+    masked_num: str,
     lang_name: str,
-    display_num: str,
-    otp_code: str,
+    full_message: str,
     prefix_val: str,
 ) -> str:
+    safe_msg = escape_html(full_message)
     return (
-        f"{flg} <b>#{iso_code}</b>  |  <code>{display_num}</code>\n"
+        f"{flg} <b>#{iso_code}</b> {svc_logo} <code>{masked_num}</code>  |\n"
         f"🔊 <b>{lang_name}</b>\n"
-        f"<blockquote>🔑 <code>{otp_code}</code></blockquote>\n"
+        f"<blockquote>{safe_msg}</blockquote>\n"
         f"<blockquote>#️⃣ <b>Prefix:</b> <code>{prefix_val}</code></blockquote>"
     )
 
 
-def build_reply_markup(otp_code: str) -> dict | None:
+def build_reply_markup(otp_code: str, svc_logo: str) -> dict | None:
     keyboard = []
     if otp_code:
         keyboard.append([{
-            "text": f"🔑 {otp_code}",
+            "text": f"{svc_logo} {otp_code}",
             "copy_text": {"text": otp_code},
         }])
 
@@ -246,7 +300,13 @@ def build_reply_markup(otp_code: str) -> dict | None:
     return {"inline_keyboard": keyboard}
 
 
-async def send_telegram_otp(session: aiohttp.ClientSession, chat_id: str, text: str, otp_code: str) -> bool:
+async def send_telegram_otp(
+    session: aiohttp.ClientSession,
+    chat_id: str,
+    text: str,
+    otp_code: str,
+    svc_logo: str,
+) -> bool:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": chat_id,
@@ -254,7 +314,7 @@ async def send_telegram_otp(session: aiohttp.ClientSession, chat_id: str, text: 
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    markup = build_reply_markup(otp_code)
+    markup = build_reply_markup(otp_code, svc_logo)
     if markup:
         payload["reply_markup"] = markup
 
@@ -263,7 +323,6 @@ async def send_telegram_otp(session: aiohttp.ClientSession, chat_id: str, text: 
             data = await resp.json(content_type=None)
             if resp.status == 200 and data.get("ok"):
                 return True
-            # পুরনো Telegram API/ক্লায়েন্টে copy_text সাপোর্ট না করলে সাধারণ বাটন দিয়ে fallback করবে
             if "copy_text" in str(data):
                 fallback_rows = []
                 if CHANNEL_URL.startswith(("https://", "http://")):
@@ -350,12 +409,15 @@ async def poll_single_panel(
                     continue
 
                 flg, iso_code, cc = detect_country_info(dg)
+                svc_logo = detect_service_logo(body_text, m)
+                masked_num = mask_number_last3(dg, raw_num)
                 lang_name = detect_language_name(body_text, iso_code)
                 prefix_val = extract_prefix_value(dg, cc)
-                display_num = f"+{dg}" if dg else (raw_num or "Unknown")
 
-                card = build_card_text(flg, iso_code, lang_name, display_num, otp_code, prefix_val)
-                ok = await send_telegram_otp(session, chat_id, card, otp_code)
+                card = build_card_text(
+                    flg, iso_code, svc_logo, masked_num, lang_name, body_text, prefix_val
+                )
+                ok = await send_telegram_otp(session, chat_id, card, otp_code, svc_logo)
                 if ok:
                     forwarded += 1
                     async with lock:
