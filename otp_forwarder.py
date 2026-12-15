@@ -26,7 +26,7 @@ CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
 NUMBER_BOT_URL = os.getenv("NUMBER_BOT_URL", "").strip()
 
 POLL_SECONDS = max(5, int(os.getenv("FORWARDER_POLL_SECONDS", "8")))
-MAX_AGE_MIN = int(os.getenv("FORWARDER_MAX_AGE_MIN", "30"))
+MAX_AGE_MIN = int(os.getenv("FORWARDER_MAX_AGE_MIN", "60"))
 SEEN_FILE = os.getenv("FORWARDER_SEEN_FILE", "forwarder_seen.json")
 
 
@@ -52,7 +52,7 @@ def load_panels() -> list[dict]:
                     if not isinstance(item, dict):
                         continue
                     url = str(item.get("url") or item.get("base_url") or "").strip().rstrip("/")
-                    key = str(item.get("key") or item.get("api_key") or "").strip()
+                    key = str(item.get("key") or item.get("api_key") or item.get("token") or "").strip()
                     name = str(item.get("name") or f"Panel-{idx}").strip()
                     if url and key:
                         panels.append({"name": name, "base_url": url, "api_key": key})
@@ -120,10 +120,9 @@ def detect_country_info(raw_number: str) -> tuple[str, str, str]:
 
 
 def detect_service_logo(text: str, msg: dict | None = None) -> str:
-    """মেসেজ বা প্যানেল ডাটা থেকে সার্ভিস অটো ডিটেক্ট করে উপযুক্ত লোগো/ইমোজি দেয়।"""
     extra_parts = [text or ""]
     if isinstance(msg, dict):
-        for k in ("service", "app", "sender", "from", "source"):
+        for k in ("cli", "service", "app", "sender", "from", "source"):
             v = msg.get(k)
             if v:
                 extra_parts.append(str(v))
@@ -237,11 +236,13 @@ def extract_prefix_value(digits: str, cc: str) -> str:
 def age_in_minutes(received_at: str) -> float:
     if not received_at:
         return 0.0
+    s = received_at.strip()
     try:
-        dt = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if dt.tzinfo is None:
+            # SevenOneTel DT সাধারণত UTC/সার্ভার সময়ে থাকে; সামান্য ক্লক পার্থক্য ধরতে -5 মিনিট ছাড় দিচ্ছি
             dt = dt.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - dt).total_seconds() / 60.0
+        return (datetime.now(timezone.utc) - dt).total_seconds() / 60.0 - 5.0
     except Exception:
         return 0.0
 
@@ -250,8 +251,8 @@ def build_fingerprint(panel_name: str, msg: dict) -> str:
     raw = "|".join([
         panel_name,
         str(msg.get("id") or ""),
-        str(msg.get("received_at") or ""),
-        str(msg.get("number") or ""),
+        str(msg.get("DT") or msg.get("received_at") or ""),
+        str(msg.get("num") or msg.get("number") or ""),
         str(msg.get("message") or msg.get("text") or ""),
     ])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
@@ -343,16 +344,32 @@ async def send_telegram_otp(
 
 async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> list[dict]:
     base = panel["base_url"].rstrip("/")
-    headers = {
-        "Authorization": f"Bearer {panel['api_key']}",
-        "Accept": "application/json",
-    }
-    start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    # SevenOneTel বা /cdrs এন্ডপয়েন্টের জন্য ?token=... ও date_from/date_to ব্যবহার
+    if base.endswith("/cdrs") or "sevenonetel.com" in base:
+        target_url = base if base.endswith("/cdrs") else base + "/client/cdrs"
+        params = {
+            "token": panel["api_key"],
+            "date_from": yesterday_str,
+            "date_to": today_str,
+            "records": 50,
+            "start": 0,
+        }
+        headers = {"Accept": "application/json"}
+    else:
+        target_url = base + "/messages"
+        params = {"per_page": 200, "start_date": yesterday_str}
+        headers = {
+            "Authorization": f"Bearer {panel['api_key']}",
+            "Accept": "application/json",
+        }
 
     for _ in range(3):
         async with session.get(
-            base + "/messages",
-            params={"per_page": 200, "start_date": start_date},
+            target_url,
+            params=params,
             headers=headers,
             timeout=aiohttp.ClientTimeout(total=25),
         ) as resp:
@@ -393,13 +410,18 @@ async def poll_single_panel(
                     if fp in seen:
                         continue
 
-                if age_in_minutes(str(m.get("received_at") or "")) > MAX_AGE_MIN:
+                ts_val = str(m.get("DT") or m.get("received_at") or m.get("date") or "")
+                if age_in_minutes(ts_val) > MAX_AGE_MIN:
                     async with lock:
                         seen[fp] = int(datetime.now(timezone.utc).timestamp())
                     continue
 
-                raw_num = str(m.get("number") or m.get("phone") or m.get("to") or "").strip()
-                body_text = str(m.get("message") or m.get("text") or m.get("sms") or "").strip()
+                raw_num = str(
+                    m.get("num") or m.get("number") or m.get("phone") or m.get("to") or ""
+                ).strip()
+                body_text = str(
+                    m.get("message") or m.get("text") or m.get("sms") or ""
+                ).strip()
                 dg = digits_only(raw_num)
                 otp_code = extract_otp_only(body_text, dg)
 
