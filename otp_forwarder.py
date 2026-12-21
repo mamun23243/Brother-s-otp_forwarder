@@ -129,8 +129,8 @@ def detect_service_logo(text: str, msg: dict | None = None) -> str:
     low = " ".join(extra_parts).lower()
 
     service_rules: list[tuple[tuple[str, ...], str]] = [
-        (("whatsapp", "wa business", "wa "), "💬"),
-        (("telegram", "tg "), "✈️"),
+        (("whatsapp", "wa business", "wa "), "ws"),
+        (("telegram", "tg "), "TG"),
         (("google", "gmail", "youtube"), "🔵"),
         (("facebook", "fb ", "meta"), "📘"),
         (("instagram", "insta", "ig "), "📸"),
