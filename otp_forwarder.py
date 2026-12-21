@@ -1,6 +1,5 @@
 import asyncio
 import hashlib
-import io
 import json
 import logging
 import os
@@ -8,7 +7,6 @@ import re
 from datetime import datetime, timedelta, timezone
 import aiohttp
 import phonenumbers
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 try:
     from dotenv import load_dotenv
@@ -26,13 +24,10 @@ BOT_TOKEN = os.getenv("OTP_FORWARDER_BOT_TOKEN", os.getenv("USER_BOT_TOKEN", "")
 OTP_GROUP_ID = os.getenv("OTP_GROUP_ID", "").strip()
 CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
 NUMBER_BOT_URL = os.getenv("NUMBER_BOT_URL", "").strip()
-BRAND_NAME = os.getenv("OTP_BRAND_NAME", "BROTHER'S OTP GROUP").strip()
-FONT_PATH = os.getenv("OTP_FONT_PATH", "").strip()
 
 POLL_SECONDS = max(5, int(os.getenv("FORWARDER_POLL_SECONDS", "8")))
 MAX_AGE_MIN = int(os.getenv("FORWARDER_MAX_AGE_MIN", "60"))
 SEEN_FILE = os.getenv("FORWARDER_SEEN_FILE", "forwarder_seen.json")
-RUN_ONCE = os.getenv("RUN_ONCE", "0").strip().lower() in ("1", "true", "yes")
 
 
 def clean_env_json(raw: str) -> str:
@@ -100,10 +95,16 @@ def digits_only(s: str) -> str:
     return re.sub(r"\D", "", s or "")
 
 
-def detect_country_info(raw_number: str) -> tuple[str, str]:
+def iso_to_flag(iso: str) -> str:
+    if iso and len(iso) == 2 and iso.isalpha():
+        return "".join(chr(0x1F1E6 + ord(c) - 65) for c in iso.upper())
+    return "🌍"
+
+
+def detect_country_info(raw_number: str) -> tuple[str, str, str]:
     dg = digits_only(raw_number)
     if not dg:
-        return "UN", ""
+        return "🌍", "UN", ""
     try:
         parsed = phonenumbers.parse("+" + dg)
         iso = (
@@ -111,10 +112,11 @@ def detect_country_info(raw_number: str) -> tuple[str, str]:
             or phonenumbers.region_code_for_country_code(parsed.country_code)
             or "UN"
         )
+        flg = iso_to_flag(iso)
         cc = str(parsed.country_code or "")
-        return iso.upper(), cc
+        return flg, iso.upper(), cc
     except Exception:
-        return "UN", dg[:3]
+        return "🌍", "UN", dg[:3]
 
 
 def detect_service_logo(text: str, msg: dict | None = None) -> str:
@@ -147,10 +149,56 @@ def detect_service_logo(text: str, msg: dict | None = None) -> str:
         (("snapchat",), "👻"),
         (("linkedin",), "💼"),
     ]
+
     for keywords, logo in service_rules:
         if any(kw in low for kw in keywords):
             return logo
     return "📩"
+
+
+def detect_language_name(text: str, iso_hint: str = "") -> str:
+    t = text or ""
+    if re.search(r"[\u0980-\u09FF]", t):
+        return "Bengali"
+    if re.search(r"[\u0600-\u06FF]", t):
+        return "Arabic"
+    if re.search(r"[\u0900-\u097F]", t):
+        return "Hindi"
+    if re.search(r"[\u0400-\u04FF]", t):
+        return "Russian"
+    if re.search(r"[\u4E00-\u9FFF]", t):
+        return "Chinese"
+
+    low = f" {t.lower()} "
+    if any(w in low for w in (" código ", " verificación ", " tu código ")):
+        return "Spanish"
+    if any(w in low for w in (" code ", " votre code ", " vérification ")):
+        return "French"
+    if any(w in low for w in (" seu código ", " confirmação ")):
+        return "Portuguese"
+    if any(w in low for w in (" kod ", " doğrulama ")):
+        return "Turkish"
+    if any(w in low for w in (" kode ", " verifikasi ")):
+        return "Indonesian"
+    if re.search(r"[A-Za-z]", t):
+        return "English"
+
+    lang_by_iso = {
+        "BD": "Bengali",
+        "NP": "Nepali",
+        "SA": "Arabic", "AE": "Arabic", "EG": "Arabic",
+        "SD": "Arabic", "IQ": "Arabic", "JO": "Arabic",
+        "IN": "Hindi",
+        "RU": "Russian",
+        "UA": "Ukrainian",
+        "CN": "Chinese",
+        "ID": "Indonesian",
+        "TR": "Turkish",
+        "BR": "Portuguese", "PT": "Portuguese",
+        "FR": "French",
+        "ES": "Spanish",
+    }
+    return lang_by_iso.get((iso_hint or "").upper(), "English")
 
 
 def extract_otp_only(text: str, phone_digits: str = "") -> str:
@@ -167,7 +215,9 @@ def extract_otp_only(text: str, phone_digits: str = "") -> str:
 
 def mask_number_last3(dg: str, raw_number: str) -> str:
     if len(dg) >= 7:
-        return f"+{dg[:4]}***{dg[-3:]}"
+        head = dg[:4]
+        tail = dg[-3:]
+        return f"+{head}***{tail}"
     if len(dg) >= 4:
         return f"+{dg[:2]}***{dg[-3:]}"
     if dg:
@@ -190,6 +240,7 @@ def age_in_minutes(received_at: str) -> float:
     try:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if dt.tzinfo is None:
+            # SevenOneTel DT সাধারণত UTC/সার্ভার সময়ে থাকে; সামান্য ক্লক পার্থক্য ধরতে -5 মিনিট ছাড় দিচ্ছি
             dt = dt.replace(tzinfo=timezone.utc)
         return (datetime.now(timezone.utc) - dt).total_seconds() / 60.0 - 5.0
     except Exception:
@@ -207,80 +258,33 @@ def build_fingerprint(panel_name: str, msg: dict) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def load_font(size: int):
-    candidates = [
-        FONT_PATH,
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "arialbd.ttf",
-    ]
-    for p in candidates:
-        if p and os.path.exists(p):
-            try:
-                return ImageFont.truetype(p, size)
-            except Exception:
-                pass
-    return ImageFont.load_default()
+def escape_html(s: str) -> str:
+    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def draw_country_badge(draw: ImageDraw.ImageDraw, iso_code: str, x: int, y: int, w: int = 122, h: int = 66, font=None):
-    iso = (iso_code or "UN").upper()
-    draw.rounded_rectangle([x, y, x + w, y + h], radius=10, fill=(18, 44, 66, 255), outline=(65, 195, 235, 255), width=2)
-    if iso == "IQ":
-        sh = h // 3
-        draw.rectangle([x + 6, y + 6, x + w - 6, y + 6 + sh], fill=(206, 17, 38, 255))
-        draw.rectangle([x + 6, y + 6 + sh, x + w - 6, y + 6 + sh * 2], fill=(245, 248, 250, 255))
-        draw.rectangle([x + 6, y + 6 + sh * 2, x + w - 6, y + h - 6], fill=(20, 24, 28, 255))
-        if font:
-            draw.text((x + 40, y + 19), "IQ", fill=(0, 122, 61, 255), font=font)
-    elif font:
-        draw.text((x + 36, y + 19), iso[:2], fill=(120, 238, 255, 255), font=font)
-
-
-def render_cyber_card(masked_num: str, prefix_val: str, iso_code: str, otp_code: str) -> bytes:
-    w, h = 920, 560
-    img = Image.new("RGBA", (w, h), (8, 20, 32, 255))
-    draw = ImageDraw.Draw(img)
-
-    draw.rounded_rectangle([24, 24, w - 24, h - 24], radius=36, fill=(14, 30, 46, 255), outline=(42, 148, 188, 255), width=3)
-
-    f_title = load_font(34)
-    f_sub = load_font(25)
-    f_badge = load_font(24)
-    f_code = load_font(96)
-
-    draw.ellipse([60, 58, 126, 124], fill=(28, 56, 78, 255), outline=(245, 196, 65, 255), width=3)
-    draw.text((146, 56), BRAND_NAME, fill=(238, 250, 255, 255), font=f_title)
-    draw.text((146, 102), f"{masked_num}  |  Prefix: {prefix_val}", fill=(145, 184, 205, 255), font=f_sub)
-    draw_country_badge(draw, iso_code, w - 186, 58, font=f_badge)
-
-    box = [64, 168, w - 64, 488]
-    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    gdraw.rounded_rectangle(box, radius=30, outline=(0, 229, 255, 230), width=10)
-    glow = glow.filter(ImageFilter.GaussianBlur(14))
-    img = Image.alpha_composite(img, glow)
-    draw = ImageDraw.Draw(img)
-
-    draw.rounded_rectangle(box, radius=30, fill=(10, 26, 42, 245), outline=(45, 225, 255, 255), width=4)
-    draw.rectangle([58, 255, 76, 395], fill=(245, 178, 45, 255))
-    draw.rectangle([w - 76, 255, w - 58, 395], fill=(245, 178, 45, 255))
-
-    draw.text((312, 202), "VERIFICATION CODE", fill=(115, 225, 255, 255), font=f_sub)
-
-    bbox = draw.textbbox((0, 0), otp_code, font=f_code)
-    tw = bbox[2] - bbox[0]
-    draw.text(((w - tw) // 2, 272), otp_code, fill=(140, 246, 255, 255), font=f_code)
-
-    out = io.BytesIO()
-    img.convert("RGB").save(out, format="PNG", optimize=True)
-    return out.getvalue()
+def build_card_text(
+    flg: str,
+    iso_code: str,
+    svc_logo: str,
+    masked_num: str,
+    lang_name: str,
+    full_message: str,
+    prefix_val: str,
+) -> str:
+    safe_msg = escape_html(full_message)
+    return (
+        f"{flg} <b>#{iso_code}</b> {svc_logo} <code>{masked_num}</code>  |\n"
+        f"🔊 <b>{lang_name}</b>\n"
+        f"<blockquote>{safe_msg}</blockquote>\n"
+        f"<blockquote>#️⃣ <b>Prefix:</b> <code>{prefix_val}</code></blockquote>"
+    )
 
 
 def build_reply_markup(otp_code: str, svc_logo: str) -> dict | None:
     keyboard = []
     if otp_code:
         keyboard.append([{
-            "text": f"Click to Copy: {otp_code}",
+            "text": f"{svc_logo} {otp_code}",
             "copy_text": {"text": otp_code},
         }])
 
@@ -292,46 +296,46 @@ def build_reply_markup(otp_code: str, svc_logo: str) -> dict | None:
     if link_row:
         keyboard.append(link_row)
 
-    return {"inline_keyboard": keyboard} if keyboard else None
+    if not keyboard:
+        return None
+    return {"inline_keyboard": keyboard}
 
 
-async def send_telegram_otp_card(
+async def send_telegram_otp(
     session: aiohttp.ClientSession,
     chat_id: str,
-    png_bytes: bytes,
+    text: str,
     otp_code: str,
     svc_logo: str,
 ) -> bool:
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-    form = aiohttp.FormData()
-    form.add_field("chat_id", chat_id)
-    form.add_field("photo", png_bytes, filename="otp_card.png", content_type="image/png")
-
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
     markup = build_reply_markup(otp_code, svc_logo)
     if markup:
-        form.add_field("reply_markup", json.dumps(markup))
+        payload["reply_markup"] = markup
 
     try:
-        async with session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=25)) as resp:
+        async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=20)) as resp:
             data = await resp.json(content_type=None)
             if resp.status == 200 and data.get("ok"):
                 return True
             if "copy_text" in str(data):
-                link_row = []
+                fallback_rows = []
                 if CHANNEL_URL.startswith(("https://", "http://")):
-                    link_row.append({"text": "✨ Channel", "url": CHANNEL_URL})
+                    fallback_rows.append({"text": "✨ Channel", "url": CHANNEL_URL})
                 if NUMBER_BOT_URL.startswith(("https://", "http://")):
-                    link_row.append({"text": "🚀 Bot Link", "url": NUMBER_BOT_URL})
-                form2 = aiohttp.FormData()
-                form2.add_field("chat_id", chat_id)
-                form2.add_field("photo", png_bytes, filename="otp_card.png", content_type="image/png")
-                if link_row:
-                    form2.add_field("reply_markup", json.dumps({"inline_keyboard": [link_row]}))
-                async with session.post(url, data=form2, timeout=aiohttp.ClientTimeout(total=25)) as resp2:
+                    fallback_rows.append({"text": "🚀 Bot Link", "url": NUMBER_BOT_URL})
+                payload["reply_markup"] = {"inline_keyboard": [fallback_rows]} if fallback_rows else None
+                async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=20)) as resp2:
                     data2 = await resp2.json(content_type=None)
                     if resp2.status == 200 and data2.get("ok"):
                         return True
-            log.warning("Telegram sendPhoto error (%s): %s", resp.status, data)
+            log.warning("Telegram sendMessage error (%s): %s", resp.status, data)
             return False
     except Exception as e:
         log.warning("Telegram send error: %s", e)
@@ -343,6 +347,7 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
 
+    # SevenOneTel বা /cdrs এন্ডপয়েন্টের জন্য ?token=... ও date_from/date_to ব্যবহার
     if base.endswith("/cdrs") or "sevenonetel.com" in base:
         target_url = base if base.endswith("/cdrs") else base + "/client/cdrs"
         params = {
@@ -425,13 +430,16 @@ async def poll_single_panel(
                         seen[fp] = int(datetime.now(timezone.utc).timestamp())
                     continue
 
-                iso_code, cc = detect_country_info(dg)
+                flg, iso_code, cc = detect_country_info(dg)
                 svc_logo = detect_service_logo(body_text, m)
                 masked_num = mask_number_last3(dg, raw_num)
+                lang_name = detect_language_name(body_text, iso_code)
                 prefix_val = extract_prefix_value(dg, cc)
 
-                png_card = render_cyber_card(masked_num, prefix_val, iso_code, otp_code)
-                ok = await send_telegram_otp_card(session, chat_id, png_card, otp_code, svc_logo)
+                card = build_card_text(
+                    flg, iso_code, svc_logo, masked_num, lang_name, body_text, prefix_val
+                )
+                ok = await send_telegram_otp(session, chat_id, card, otp_code, svc_logo)
                 if ok:
                     forwarded += 1
                     async with lock:
@@ -445,8 +453,6 @@ async def poll_single_panel(
         except Exception as e:
             log.warning("[%s] Poll error: %s", name, e)
 
-        if RUN_ONCE:
-            break
         await asyncio.sleep(POLL_SECONDS)
 
 
