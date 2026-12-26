@@ -155,8 +155,8 @@ def detect_service_logo(text: str, msg: dict | None = None) -> str:
     low = " ".join(extra_parts).lower()
 
     service_rules: list[tuple[tuple[str, ...], str]] = [
-        (("whatsapp", "wa business", "wa "), "🟢"),
-        (("telegram", "tg "), "✈️"),
+        (("whatsapp", "wa business", "wa ", "واتساب"), "ws"),
+        (("telegram", "tg "), "TG"),
         (("google", "gmail", "youtube"), "🔵"),
         (("facebook", "fb ", "meta"), "📘"),
         (("instagram", "insta", "ig "), "📸"),
@@ -232,7 +232,7 @@ def extract_otp_only(text: str, phone_digits: str = "") -> str:
 
 def mask_number_last3(dg: str, raw_number: str) -> str:
     if len(dg) >= 7:
-        return f"+{dg[:4]}***{dg[-3:]}"
+        return f"+{dg[:3]}***{dg[-3:]}"
     if len(dg) >= 4:
         return f"+{dg[:2]}***{dg[-3:]}"
     if dg:
@@ -244,8 +244,8 @@ def extract_prefix_value(digits: str, cc: str) -> str:
     if not digits:
         return "-"
     if cc and digits.startswith(cc) and len(digits) > len(cc) + 2:
-        return digits[: len(cc) + 4]
-    return digits[:7]
+        return digits[: len(cc) + 5]
+    return digits[:8]
 
 
 def pick_number_and_body(msg: dict) -> tuple[str, str, str]:
@@ -342,7 +342,6 @@ def escape_html(s: str) -> str:
 
 
 def build_card_text(
-    panel_name: str,
     flg: str,
     iso_code: str,
     svc_logo: str,
@@ -352,9 +351,8 @@ def build_card_text(
     prefix_val: str,
 ) -> str:
     safe_msg = escape_html(full_message)
-    safe_panel = escape_html(panel_name)
     return (
-        f"{flg} <b>#{iso_code}</b> {svc_logo} <code>{masked_num}</code>  |  <i>{safe_panel}</i>\n"
+        f"{flg} <b>#{iso_code}</b> {svc_logo} <code>{masked_num}</code>  |\n"
         f"🔊 <b>{lang_name}</b>\n"
         f"<blockquote>{safe_msg}</blockquote>\n"
         f"<blockquote>#️⃣ <b>Prefix:</b> <code>{prefix_val}</code></blockquote>"
@@ -364,9 +362,10 @@ def build_card_text(
 def build_reply_markup(otp_code: str, svc_logo: str) -> dict | None:
     keyboard = []
     if otp_code:
+        clean_otp = digits_only(otp_code) or otp_code
         keyboard.append([{
             "text": f"{svc_logo} {otp_code}",
-            "copy_text": {"text": digits_only(otp_code) or otp_code},
+            "copy_text": {"text": clean_otp},
         }])
     link_row = []
     if CHANNEL_URL.startswith(("https://", "http://")):
@@ -455,7 +454,11 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
     elif "/crapi/" in base or "/functions/" in base:
         target_url = base
         params = {"token": panel["api_key"], "api_key": panel["api_key"]}
-        headers = {"Accept": "application/json", "x-api-key": panel["api_key"], "Authorization": f"Bearer {panel['api_key']}"}
+        headers = {
+            "Accept": "application/json",
+            "x-api-key": panel["api_key"],
+            "Authorization": f"Bearer {panel['api_key']}",
+        }
     else:
         target_url = base + "/messages"
         params = {"per_page": 200, "start_date": today_str}
@@ -535,7 +538,7 @@ async def poll_single_panel(
                 prefix_val = extract_prefix_value(dg, cc)
 
                 card = build_card_text(
-                    name, flg, iso_code, svc_logo, masked_num, lang_name, body_text, prefix_val
+                    flg, iso_code, svc_logo, masked_num, lang_name, body_text, prefix_val
                 )
                 if await send_telegram_otp(session, chat_id, card, otp_code, svc_logo):
                     forwarded += 1
