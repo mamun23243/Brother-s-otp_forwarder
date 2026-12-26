@@ -26,8 +26,9 @@ CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
 NUMBER_BOT_URL = os.getenv("NUMBER_BOT_URL", "").strip()
 
 POLL_SECONDS = max(5, int(os.getenv("FORWARDER_POLL_SECONDS", "8")))
-MAX_AGE_MIN = int(os.getenv("FORWARDER_MAX_AGE_MIN", "60"))
+PANEL_TZ_OFFSET_HOURS = float(os.getenv("FORWARDER_PANEL_TZ_OFFSET_HOURS", "6"))
 SEEN_FILE = os.getenv("FORWARDER_SEEN_FILE", "forwarder_seen.json").strip() or "forwarder_seen.json"
+SEEN_RETENTION_SEC = 86400 * 3
 
 
 def clean_env_json(raw: str) -> str:
@@ -77,7 +78,11 @@ def load_seen() -> dict[str, int]:
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            return {
+                str(k): int(v)
+                for k, v in data.items()
+                if isinstance(v, (int, float, str)) and str(v).isdigit()
+            } if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -88,7 +93,7 @@ def save_seen(seen: dict[str, int]):
         if parent:
             os.makedirs(parent, exist_ok=True)
         now_ts = int(datetime.now(timezone.utc).timestamp())
-        trimmed = {k: v for k, v in seen.items() if now_ts - int(v) < 86400 * 2}
+        trimmed = {k: v for k, v in seen.items() if now_ts - int(v) < SEEN_RETENTION_SEC}
         tmp_path = SEEN_FILE + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(trimmed, f)
@@ -228,25 +233,56 @@ def extract_prefix_value(digits: str, cc: str) -> str:
     return digits[:7]
 
 
-def age_in_minutes(received_at: str) -> float:
-    if not received_at:
-        return 0.0
-    s = received_at.strip()
+def parse_message_datetime(received_at: str) -> datetime | None:
+    s = (received_at or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        try:
+            ts = float(s)
+            if ts > 1e12:
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
+        except Exception:
+            return None
+
     try:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - dt).total_seconds() / 60.0 - 5.0
+            tz = timezone(timedelta(hours=PANEL_TZ_OFFSET_HOURS))
+            dt = dt.replace(tzinfo=tz)
+        return dt.astimezone(timezone.utc)
     except Exception:
-        return 0.0
+        pass
+
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%d/%m/%Y %H:%M:%S"):
+        try:
+            dt = datetime.strptime(s, fmt)
+            tz = timezone(timedelta(hours=PANEL_TZ_OFFSET_HOURS))
+            return dt.replace(tzinfo=tz).astimezone(timezone.utc)
+        except Exception:
+            continue
+    return None
+
+
+def is_today_and_after_boot(received_at: str, boot_utc: datetime) -> bool:
+    dt = parse_message_datetime(received_at)
+    if dt is None:
+        return False
+    panel_tz = timezone(timedelta(hours=PANEL_TZ_OFFSET_HOURS))
+    today_panel = datetime.now(panel_tz).date()
+    if dt.astimezone(panel_tz).date() != today_panel:
+        return False
+    # আপডেট/স্টার্ট হওয়ার আগের কোড বাদ (১ মিনিট clock skew ছাড়)
+    return dt >= (boot_utc - timedelta(minutes=1))
 
 
 def build_fingerprint(panel_name: str, msg: dict) -> str:
     raw = "|".join([
         panel_name,
         str(msg.get("id") or msg.get("_id") or ""),
-        str(msg.get("DT") or msg.get("received_at") or msg.get("created_at") or ""),
-        str(msg.get("num") or msg.get("number") or msg.get("phone") or msg.get("to") or ""),
+        str(msg.get("DT") or msg.get("received_at") or msg.get("created_at") or msg.get("date") or ""),
+        str(msg.get("num") or msg.get("number") or msg.get("phone") or msg.get("to") or msg.get("did") or ""),
         str(msg.get("message") or msg.get("text") or msg.get("sms") or msg.get("body") or ""),
     ])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
@@ -333,8 +369,8 @@ def extract_list_from_payload(data) -> list[dict]:
 async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> list[dict]:
     base = panel["base_url"].rstrip("/")
     ptype = panel.get("type", "")
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    panel_tz = timezone(timedelta(hours=PANEL_TZ_OFFSET_HOURS))
+    today_str = datetime.now(panel_tz).strftime("%Y-%m-%d")
 
     if ptype == "cdr_token" or "primesms.site" in base or base.endswith("/api/messages/cdr"):
         target_url = base if base.endswith("/cdr") else base + "/api/messages/cdr"
@@ -344,7 +380,7 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
         target_url = base if base.endswith("/cdrs") else base + "/client/cdrs"
         params = {
             "token": panel["api_key"],
-            "date_from": yesterday_str,
+            "date_from": today_str,
             "date_to": today_str,
             "records": 50,
             "start": 0,
@@ -352,7 +388,7 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
         headers = {"Accept": "application/json"}
     else:
         target_url = base + "/messages"
-        params = {"per_page": 200, "start_date": yesterday_str}
+        params = {"per_page": 200, "start_date": today_str}
         headers = {
             "Authorization": f"Bearer {panel['api_key']}",
             "Accept": "application/json",
@@ -376,14 +412,34 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
     return []
 
 
-async def poll_single_panel(session: aiohttp.ClientSession, panel: dict, chat_id: str, seen: dict[str, int], lock: asyncio.Lock):
+async def poll_single_panel(
+    session: aiohttp.ClientSession,
+    panel: dict,
+    chat_id: str,
+    seen: dict[str, int],
+    lock: asyncio.Lock,
+    bootstrapped: set[str],
+    boot_utc: datetime,
+):
     name = panel["name"]
     log.info("Polling started for panel: %s (%s)", name, panel["base_url"])
 
     while True:
         try:
             msgs = await fetch_panel_messages(session, panel)
+            now_ts = int(datetime.now(timezone.utc).timestamp())
             forwarded = 0
+
+            # আপডেট/রিস্টার্টের পর প্রথমবার যা যা আছে সব seen-এ মার্ক করে রাখা হবে
+            if name not in bootstrapped:
+                async with lock:
+                    for m in msgs:
+                        seen[build_fingerprint(name, m)] = now_ts
+                    save_seen(seen)
+                    bootstrapped.add(name)
+                log.info("[%s] Baseline set (%d existing messages ignored)", name, len(msgs))
+                await asyncio.sleep(POLL_SECONDS)
+                continue
 
             for m in reversed(msgs):
                 fp = build_fingerprint(name, m)
@@ -392,9 +448,9 @@ async def poll_single_panel(session: aiohttp.ClientSession, panel: dict, chat_id
                         continue
 
                 ts_val = str(m.get("DT") or m.get("received_at") or m.get("created_at") or m.get("date") or "")
-                if age_in_minutes(ts_val) > MAX_AGE_MIN:
+                if not is_today_and_after_boot(ts_val, boot_utc):
                     async with lock:
-                        seen[fp] = int(datetime.now(timezone.utc).timestamp())
+                        seen[fp] = now_ts
                     continue
 
                 raw_num = str(m.get("num") or m.get("number") or m.get("phone") or m.get("to") or m.get("did") or "").strip()
@@ -404,7 +460,7 @@ async def poll_single_panel(session: aiohttp.ClientSession, panel: dict, chat_id
 
                 if not otp_code:
                     async with lock:
-                        seen[fp] = int(datetime.now(timezone.utc).timestamp())
+                        seen[fp] = now_ts
                     continue
 
                 flg, iso_code, cc = detect_country_info(dg)
@@ -417,7 +473,7 @@ async def poll_single_panel(session: aiohttp.ClientSession, panel: dict, chat_id
                 if await send_telegram_otp(session, chat_id, card, otp_code, svc_logo):
                     forwarded += 1
                     async with lock:
-                        seen[fp] = int(datetime.now(timezone.utc).timestamp())
+                        seen[fp] = now_ts
 
             if forwarded:
                 async with lock:
@@ -442,10 +498,14 @@ async def main():
 
     seen = load_seen()
     lock = asyncio.Lock()
+    bootstrapped: set[str] = set()
+    boot_utc = datetime.now(timezone.utc)
 
     async with aiohttp.ClientSession() as session:
         tasks = [
-            asyncio.create_task(poll_single_panel(session, p, OTP_GROUP_ID, seen, lock))
+            asyncio.create_task(
+                poll_single_panel(session, p, OTP_GROUP_ID, seen, lock, bootstrapped, boot_utc)
+            )
             for p in panels
         ]
         await asyncio.gather(*tasks)
