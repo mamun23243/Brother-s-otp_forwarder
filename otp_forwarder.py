@@ -21,14 +21,25 @@ logging.basicConfig(
 log = logging.getLogger("otp_forwarder")
 
 BOT_TOKEN = os.getenv("OTP_FORWARDER_BOT_TOKEN", os.getenv("USER_BOT_TOKEN", "")).strip()
-OTP_GROUP_ID = os.getenv("OTP_GROUP_ID", "").strip()
+OTP_GROUP_RAW = os.getenv("OTP_GROUP_ID", "").strip()
 CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
 NUMBER_BOT_URL = os.getenv("NUMBER_BOT_URL", "").strip()
 
 POLL_SECONDS = max(5, int(os.getenv("FORWARDER_POLL_SECONDS", "8")))
+MAX_AGE_MIN = max(1, int(os.getenv("FORWARDER_MAX_AGE_MIN", "180")))
 PANEL_TZ_OFFSET_HOURS = float(os.getenv("FORWARDER_PANEL_TZ_OFFSET_HOURS", "6"))
+BOOTSTRAP_SKIP = os.getenv("FORWARDER_BOOTSTRAP_SKIP", "0").strip().lower() in ("1", "true", "yes", "on")
 SEEN_FILE = os.getenv("FORWARDER_SEEN_FILE", "forwarder_seen.json").strip() or "forwarder_seen.json"
 SEEN_RETENTION_SEC = 86400 * 3
+
+
+def parse_chat_id(raw: str):
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.lstrip("-").isdigit():
+        return int(s)
+    return s
 
 
 def clean_env_json(raw: str) -> str:
@@ -78,11 +89,15 @@ def load_seen() -> dict[str, int]:
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return {
-                str(k): int(v)
-                for k, v in data.items()
-                if isinstance(v, (int, float, str)) and str(v).isdigit()
-            } if isinstance(data, dict) else {}
+            if not isinstance(data, dict):
+                return {}
+            out: dict[str, int] = {}
+            for k, v in data.items():
+                try:
+                    out[str(k)] = int(v)
+                except Exception:
+                    continue
+            return out
     except Exception:
         return {}
 
@@ -140,8 +155,8 @@ def detect_service_logo(text: str, msg: dict | None = None) -> str:
     low = " ".join(extra_parts).lower()
 
     service_rules: list[tuple[tuple[str, ...], str]] = [
-        (("whatsapp", "wa business", "wa "), "ws"),
-        (("telegram", "tg "), "TG"),
+        (("whatsapp", "wa business", "wa "), "🟢"),
+        (("telegram", "tg "), "✈️"),
         (("google", "gmail", "youtube"), "🔵"),
         (("facebook", "fb ", "meta"), "📘"),
         (("instagram", "insta", "ig "), "📸"),
@@ -233,6 +248,31 @@ def extract_prefix_value(digits: str, cc: str) -> str:
     return digits[:7]
 
 
+def pick_number_and_body(msg: dict) -> tuple[str, str, str]:
+    raw_num = ""
+    for k in ("num", "number", "phone", "to", "did", "dst", "destination", "msisdn", "recipient"):
+        v = msg.get(k)
+        if v is not None and str(v).strip():
+            raw_num = str(v).strip()
+            break
+
+    body_text = ""
+    for k in ("message", "text", "sms", "body", "content", "otp_text", "msg"):
+        v = msg.get(k)
+        if v is not None and str(v).strip():
+            body_text = str(v).strip()
+            break
+
+    ts_val = ""
+    for k in ("DT", "dt", "received_at", "created_at", "date", "time", "timestamp", "datetime"):
+        v = msg.get(k)
+        if v is not None and str(v).strip():
+            ts_val = str(v).strip()
+            break
+
+    return raw_num, body_text, ts_val
+
+
 def parse_message_datetime(received_at: str) -> datetime | None:
     s = (received_at or "").strip()
     if not s:
@@ -255,7 +295,14 @@ def parse_message_datetime(received_at: str) -> datetime | None:
     except Exception:
         pass
 
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%d/%m/%Y %H:%M:%S"):
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%d-%m-%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M:%S",
+    ):
         try:
             dt = datetime.strptime(s, fmt)
             tz = timezone(timedelta(hours=PANEL_TZ_OFFSET_HOURS))
@@ -265,25 +312,27 @@ def parse_message_datetime(received_at: str) -> datetime | None:
     return None
 
 
-def is_today_and_after_boot(received_at: str, boot_utc: datetime) -> bool:
+def is_fresh_today(received_at: str) -> bool:
     dt = parse_message_datetime(received_at)
     if dt is None:
-        return False
+        return True
     panel_tz = timezone(timedelta(hours=PANEL_TZ_OFFSET_HOURS))
-    today_panel = datetime.now(panel_tz).date()
-    if dt.astimezone(panel_tz).date() != today_panel:
+    now_panel = datetime.now(panel_tz)
+    dt_panel = dt.astimezone(panel_tz)
+    if dt_panel.date() != now_panel.date():
         return False
-    # আপডেট/স্টার্ট হওয়ার আগের কোড বাদ (১ মিনিট clock skew ছাড়)
-    return dt >= (boot_utc - timedelta(minutes=1))
+    age_min = (datetime.now(timezone.utc) - dt).total_seconds() / 60.0
+    return age_min >= -10.0 and age_min <= MAX_AGE_MIN
 
 
 def build_fingerprint(panel_name: str, msg: dict) -> str:
+    raw_num, body_text, ts_val = pick_number_and_body(msg)
     raw = "|".join([
         panel_name,
-        str(msg.get("id") or msg.get("_id") or ""),
-        str(msg.get("DT") or msg.get("received_at") or msg.get("created_at") or msg.get("date") or ""),
-        str(msg.get("num") or msg.get("number") or msg.get("phone") or msg.get("to") or msg.get("did") or ""),
-        str(msg.get("message") or msg.get("text") or msg.get("sms") or msg.get("body") or ""),
+        str(msg.get("id") or msg.get("_id") or msg.get("uuid") or ""),
+        ts_val,
+        digits_only(raw_num),
+        body_text,
     ])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
@@ -292,10 +341,20 @@ def escape_html(s: str) -> str:
     return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def build_card_text(flg: str, iso_code: str, svc_logo: str, masked_num: str, lang_name: str, full_message: str, prefix_val: str) -> str:
+def build_card_text(
+    panel_name: str,
+    flg: str,
+    iso_code: str,
+    svc_logo: str,
+    masked_num: str,
+    lang_name: str,
+    full_message: str,
+    prefix_val: str,
+) -> str:
     safe_msg = escape_html(full_message)
+    safe_panel = escape_html(panel_name)
     return (
-        f"{flg} <b>#{iso_code}</b> {svc_logo} <code>{masked_num}</code>  |\n"
+        f"{flg} <b>#{iso_code}</b> {svc_logo} <code>{masked_num}</code>  |  <i>{safe_panel}</i>\n"
         f"🔊 <b>{lang_name}</b>\n"
         f"<blockquote>{safe_msg}</blockquote>\n"
         f"<blockquote>#️⃣ <b>Prefix:</b> <code>{prefix_val}</code></blockquote>"
@@ -305,7 +364,10 @@ def build_card_text(flg: str, iso_code: str, svc_logo: str, masked_num: str, lan
 def build_reply_markup(otp_code: str, svc_logo: str) -> dict | None:
     keyboard = []
     if otp_code:
-        keyboard.append([{"text": f"{svc_logo} {otp_code}", "copy_text": {"text": otp_code}}])
+        keyboard.append([{
+            "text": f"{svc_logo} {otp_code}",
+            "copy_text": {"text": digits_only(otp_code) or otp_code},
+        }])
     link_row = []
     if CHANNEL_URL.startswith(("https://", "http://")):
         link_row.append({"text": "✨ Channel", "url": CHANNEL_URL})
@@ -316,7 +378,7 @@ def build_reply_markup(otp_code: str, svc_logo: str) -> dict | None:
     return {"inline_keyboard": keyboard} if keyboard else None
 
 
-async def send_telegram_otp(session: aiohttp.ClientSession, chat_id: str, text: str, otp_code: str, svc_logo: str) -> bool:
+async def send_telegram_otp(session: aiohttp.ClientSession, chat_id, text: str, otp_code: str, svc_logo: str) -> bool:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": chat_id,
@@ -333,7 +395,7 @@ async def send_telegram_otp(session: aiohttp.ClientSession, chat_id: str, text: 
             data = await resp.json(content_type=None)
             if resp.status == 200 and data.get("ok"):
                 return True
-            if "copy_text" in str(data):
+            if "copy_text" in str(data) or "BUTTON_TYPE_INVALID" in str(data):
                 fallback_rows = []
                 if CHANNEL_URL.startswith(("https://", "http://")):
                     fallback_rows.append({"text": "✨ Channel", "url": CHANNEL_URL})
@@ -355,12 +417,12 @@ def extract_list_from_payload(data) -> list[dict]:
     if isinstance(data, list):
         return [x for x in data if isinstance(x, dict)]
     if isinstance(data, dict):
-        for key in ("data", "messages", "cdrs", "records", "items", "results"):
+        for key in ("data", "messages", "cdrs", "records", "items", "results", "rows", "sms"):
             val = data.get(key)
             if isinstance(val, list):
                 return [x for x in val if isinstance(x, dict)]
             if isinstance(val, dict):
-                for sub in ("data", "messages", "cdrs", "records", "items"):
+                for sub in ("data", "messages", "cdrs", "records", "items", "rows"):
                     if isinstance(val.get(sub), list):
                         return [x for x in val[sub] if isinstance(x, dict)]
     return []
@@ -375,7 +437,11 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
     if ptype == "cdr_token" or "primesms.site" in base or base.endswith("/api/messages/cdr"):
         target_url = base if base.endswith("/cdr") else base + "/api/messages/cdr"
         params = {"token": panel["api_key"]}
-        headers = {"Accept": "application/json", "X-API-Token": panel["api_key"]}
+        headers = {
+            "Accept": "application/json",
+            "X-API-Token": panel["api_key"],
+            "Authorization": f"Bearer {panel['api_key']}",
+        }
     elif ptype == "cdrs" or base.endswith("/cdrs") or "sevenonetel.com" in base:
         target_url = base if base.endswith("/cdrs") else base + "/client/cdrs"
         params = {
@@ -386,6 +452,10 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
             "start": 0,
         }
         headers = {"Accept": "application/json"}
+    elif "/crapi/" in base or "/functions/" in base:
+        target_url = base
+        params = {"token": panel["api_key"], "api_key": panel["api_key"]}
+        headers = {"Accept": "application/json", "x-api-key": panel["api_key"], "Authorization": f"Bearer {panel['api_key']}"}
     else:
         target_url = base + "/messages"
         params = {"per_page": 200, "start_date": today_str}
@@ -415,11 +485,10 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
 async def poll_single_panel(
     session: aiohttp.ClientSession,
     panel: dict,
-    chat_id: str,
+    chat_id,
     seen: dict[str, int],
     lock: asyncio.Lock,
     bootstrapped: set[str],
-    boot_utc: datetime,
 ):
     name = panel["name"]
     log.info("Polling started for panel: %s (%s)", name, panel["base_url"])
@@ -430,14 +499,13 @@ async def poll_single_panel(
             now_ts = int(datetime.now(timezone.utc).timestamp())
             forwarded = 0
 
-            # আপডেট/রিস্টার্টের পর প্রথমবার যা যা আছে সব seen-এ মার্ক করে রাখা হবে
-            if name not in bootstrapped:
+            if BOOTSTRAP_SKIP and name not in bootstrapped:
                 async with lock:
                     for m in msgs:
                         seen[build_fingerprint(name, m)] = now_ts
                     save_seen(seen)
                     bootstrapped.add(name)
-                log.info("[%s] Baseline set (%d existing messages ignored)", name, len(msgs))
+                log.info("[%s] Bootstrapped %d existing message(s)", name, len(msgs))
                 await asyncio.sleep(POLL_SECONDS)
                 continue
 
@@ -447,17 +515,14 @@ async def poll_single_panel(
                     if fp in seen:
                         continue
 
-                ts_val = str(m.get("DT") or m.get("received_at") or m.get("created_at") or m.get("date") or "")
-                if not is_today_and_after_boot(ts_val, boot_utc):
+                raw_num, body_text, ts_val = pick_number_and_body(m)
+                if not is_fresh_today(ts_val):
                     async with lock:
                         seen[fp] = now_ts
                     continue
 
-                raw_num = str(m.get("num") or m.get("number") or m.get("phone") or m.get("to") or m.get("did") or "").strip()
-                body_text = str(m.get("message") or m.get("text") or m.get("sms") or m.get("body") or "").strip()
                 dg = digits_only(raw_num)
                 otp_code = extract_otp_only(body_text, dg)
-
                 if not otp_code:
                     async with lock:
                         seen[fp] = now_ts
@@ -469,7 +534,9 @@ async def poll_single_panel(
                 lang_name = detect_language_name(body_text, iso_code)
                 prefix_val = extract_prefix_value(dg, cc)
 
-                card = build_card_text(flg, iso_code, svc_logo, masked_num, lang_name, body_text, prefix_val)
+                card = build_card_text(
+                    name, flg, iso_code, svc_logo, masked_num, lang_name, body_text, prefix_val
+                )
                 if await send_telegram_otp(session, chat_id, card, otp_code, svc_logo):
                     forwarded += 1
                     async with lock:
@@ -489,7 +556,8 @@ async def poll_single_panel(
 async def main():
     if not BOT_TOKEN:
         raise SystemExit("Set OTP_FORWARDER_BOT_TOKEN (or USER_BOT_TOKEN)")
-    if not OTP_GROUP_ID:
+    chat_id = parse_chat_id(OTP_GROUP_RAW)
+    if not chat_id:
         raise SystemExit("Set OTP_GROUP_ID")
 
     panels = load_panels()
@@ -499,13 +567,10 @@ async def main():
     seen = load_seen()
     lock = asyncio.Lock()
     bootstrapped: set[str] = set()
-    boot_utc = datetime.now(timezone.utc)
 
     async with aiohttp.ClientSession() as session:
         tasks = [
-            asyncio.create_task(
-                poll_single_panel(session, p, OTP_GROUP_ID, seen, lock, bootstrapped, boot_utc)
-            )
+            asyncio.create_task(poll_single_panel(session, p, chat_id, seen, lock, bootstrapped))
             for p in panels
         ]
         await asyncio.gather(*tasks)
