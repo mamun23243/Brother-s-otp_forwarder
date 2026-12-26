@@ -181,30 +181,97 @@ def detect_service_logo(text: str, msg: dict | None = None) -> str:
     return "📩"
 
 
-def detect_language_name(text: str, iso_hint: str = "") -> str:
-    t = text or ""
-    if re.search(r"[\u0980-\u09FF]", t):
-        return "Bengali"
-    if re.search(r"[\u0600-\u06FF]", t):
-        return "Arabic"
-    if re.search(r"[\u0900-\u097F]", t):
-        return "Hindi"
-    if re.search(r"[\u0400-\u04FF]", t):
-        return "Russian"
-    if re.search(r"[\u4E00-\u9FFF]", t):
-        return "Chinese"
+LANGUAGE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "English": (
+        "your", "code", "verification", "verify", "otp", "login", "sign in",
+        "account", "whatsapp", "telegram", "do not share", "don't share", "others",
+        "expires", "security", "passcode",
+    ),
+    "French": (
+        "votre", "code de vérification", "vérification", "partagez", "partager",
+        "confidentiel", "connexion", "compte", "valable",
+    ),
+    "Spanish": (
+        "código", "verificación", "verificar", "tu código", "no compartas",
+        "compartir", "cuenta", "seguridad", "acceso",
+    ),
+    "Portuguese": (
+        "código", "seu código", "confirmação", "verificação", "não compartilhe",
+        "compartilhar", "conta", "segurança",
+    ),
+    "Arabic": (
+        "رمز", "كود", "التحقق", "تفعيل", "واتساب", "تليجرام", "تشارك", "مشاركة",
+    ),
+    "Bengali": (
+        "কোড", "যাচাই", "ওটিপি", "শেয়ার", "অ্যাকাউন্ট", "নিরাপত্তা",
+    ),
+    "Hindi": (
+        "कोड", "सत्यापन", "ओटीपी", "साझा", "खाता",
+    ),
+    "Turkish": (
+        "kod", "doğrulama", "hesap", "paylaşmayın", "güvenlik",
+    ),
+    "Indonesian": (
+        "kode", "verifikasi", "akun", "jangan bagikan", "keamanan",
+    ),
+    "Russian": (
+        "код", "подтверждения", "аккаунт", "никому", "безопасность",
+    ),
+    "German": (
+        "code", "bestätigungscode", "verifizierung", "teilen", "konto", "sicherheit",
+    ),
+    "Italian": (
+        "codice", "verifica", "account", "condividere", "sicurezza",
+    ),
+}
 
-    low = f" {t.lower()} "
-    if any(w in low for w in (" código ", " verificación ", " tu código ")):
-        return "Spanish"
-    if any(w in low for w in (" code ", " votre code ", " vérification ")):
-        return "French"
-    if any(w in low for w in (" seu código ", " confirmação ")):
-        return "Portuguese"
-    if any(w in low for w in (" kod ", " doğrulama ")):
-        return "Turkish"
-    if any(w in low for w in (" kode ", " verifikasi ")):
-        return "Indonesian"
+
+def detect_language_name(text: str, iso_hint: str = "") -> str:
+    t = (text or "").strip()
+    if not t:
+        return "English"
+
+    # ১. ইউনিকোড স্ক্রিপ্ট অনুযায়ী সুনির্দিষ্ট শনাক্তকরণ
+    script_rules: list[tuple[str, str]] = [
+        (r"[\u0980-\u09FF]", "Bengali"),
+        (r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]", "Arabic"),
+        (r"[\u0900-\u097F]", "Hindi"),
+        (r"[\u0400-\u04FF]", "Russian"),
+        (r"[\u4E00-\u9FFF]", "Chinese"),
+        (r"[\u3040-\u30FF]", "Japanese"),
+        (r"[\uAC00-\uD7AF]", "Korean"),
+        (r"[\u0E00-\u0E7F]", "Thai"),
+        (r"[\u0370-\u03FF]", "Greek"),
+    ]
+    for pattern, lang in script_rules:
+        if re.search(pattern, t):
+            return lang
+
+    # ২. ল্যাটিন/শব্দভিত্তিক স্কোরিং (word boundary দিয়ে, যাতে "code:" মিস না হয়)
+    low = re.sub(r"[^a-zà-öø-ÿ0-9\s']", " ", t.lower())
+    tokens = set(low.split())
+    scores: dict[str, int] = {}
+
+    for lang, keywords in LANGUAGE_KEYWORDS.items():
+        score = 0
+        for kw in keywords:
+            if " " in kw:
+                if kw in low:
+                    score += 2
+            elif kw in tokens:
+                score += 1
+        if score > 0:
+            scores[lang] = score
+
+    if scores:
+        # English ও French/Spanish/Portuguese-এর মধ্যে সমান বা কাছাকাছি হলে English-কে অগ্রাধিকার (OTP মেসেজের জন্য)
+        best_score = max(scores.values())
+        top_langs = [k for k, v in scores.items() if v == best_score]
+        if "English" in top_langs:
+            return "English"
+        return top_langs[0]
+
+    # ৩. কোনো শব্দ না মিললে অক্ষর আছে কি না দেখুন
     if re.search(r"[A-Za-z]", t):
         return "English"
 
@@ -212,8 +279,9 @@ def detect_language_name(text: str, iso_hint: str = "") -> str:
         "BD": "Bengali", "NP": "Nepali",
         "SA": "Arabic", "AE": "Arabic", "EG": "Arabic", "SD": "Arabic", "IQ": "Arabic", "JO": "Arabic",
         "IN": "Hindi", "RU": "Russian", "UA": "Ukrainian", "CN": "Chinese",
+        "JP": "Japanese", "KR": "Korean", "TH": "Thai", "GR": "Greek",
         "ID": "Indonesian", "TR": "Turkish", "BR": "Portuguese", "PT": "Portuguese",
-        "FR": "French", "ES": "Spanish",
+        "FR": "French", "ES": "Spanish", "DE": "German", "IT": "Italian",
     }
     return lang_by_iso.get((iso_hint or "").upper(), "English")
 
