@@ -55,6 +55,24 @@ def clean_env_json(raw: str) -> str:
 def load_panels() -> list[dict]:
     panels: list[dict] = []
 
+    named_env_panels = [
+        ("PrimeSMS", "PRIME_API_URL", "PRIME_API_TOKEN", "cdr_token"),
+        ("SevenOneTel", "SEVEN_API_URL", "SEVEN_API_TOKEN", "cdrs"),
+        ("IVASMS-1", "IVASMS1_API_URL", "IVASMS1_API_KEY", "default"),
+        ("IVASMS-2", "IVASMS2_API_URL", "IVASMS2_API_KEY", "default"),
+        ("CRAPI-Stats", "CRAPI_API_URL", "CRAPI_API_KEY", "crapi"),
+        ("Agent-API", "AGENT_API_URL", "AGENT_API_KEY", "custom"),
+        ("Lovable-SMS", "LOVABLE_API_URL", "LOVABLE_API_KEY", "custom"),
+    ]
+    for name, url_var, key_var, ptype in named_env_panels:
+        url = os.getenv(url_var, "").strip().rstrip("/")
+        key = os.getenv(key_var, "").strip()
+        if url and key:
+            panels.append({"name": name, "base_url": url, "api_key": key, "type": ptype})
+
+    if panels:
+        return panels
+
     raw_json = clean_env_json(os.getenv("PANELS_JSON", ""))
     if raw_json:
         try:
@@ -231,7 +249,6 @@ def detect_language_name(text: str, iso_hint: str = "") -> str:
     if not t:
         return "English"
 
-    # ১. ইউনিকোড স্ক্রিপ্ট অনুযায়ী সুনির্দিষ্ট শনাক্তকরণ
     script_rules: list[tuple[str, str]] = [
         (r"[\u0980-\u09FF]", "Bengali"),
         (r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]", "Arabic"),
@@ -247,7 +264,6 @@ def detect_language_name(text: str, iso_hint: str = "") -> str:
         if re.search(pattern, t):
             return lang
 
-    # ২. ল্যাটিন/শব্দভিত্তিক স্কোরিং (word boundary দিয়ে, যাতে "code:" মিস না হয়)
     low = re.sub(r"[^a-zà-öø-ÿ0-9\s']", " ", t.lower())
     tokens = set(low.split())
     scores: dict[str, int] = {}
@@ -264,14 +280,12 @@ def detect_language_name(text: str, iso_hint: str = "") -> str:
             scores[lang] = score
 
     if scores:
-        # English ও French/Spanish/Portuguese-এর মধ্যে সমান বা কাছাকাছি হলে English-কে অগ্রাধিকার (OTP মেসেজের জন্য)
         best_score = max(scores.values())
         top_langs = [k for k, v in scores.items() if v == best_score]
         if "English" in top_langs:
             return "English"
         return top_langs[0]
 
-    # ৩. কোনো শব্দ না মিললে অক্ষর আছে কি না দেখুন
     if re.search(r"[A-Za-z]", t):
         return "English"
 
@@ -318,7 +332,7 @@ def extract_prefix_value(digits: str, cc: str) -> str:
 
 def pick_number_and_body(msg: dict) -> tuple[str, str, str]:
     raw_num = ""
-    for k in ("num", "number", "phone", "to", "did", "dst", "destination", "msisdn", "recipient"):
+    for k in ("num", "number", "phone", "to", "did", "dst", "destination", "msisdn", "recipient", "cli"):
         v = msg.get(k)
         if v is not None and str(v).strip():
             raw_num = str(v).strip()
@@ -499,7 +513,9 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
     base = panel["base_url"].rstrip("/")
     ptype = panel.get("type", "")
     panel_tz = timezone(timedelta(hours=PANEL_TZ_OFFSET_HOURS))
-    today_str = datetime.now(panel_tz).strftime("%Y-%m-%d")
+    now_panel = datetime.now(panel_tz)
+    today_str = now_panel.strftime("%Y-%m-%d")
+    yesterday_str = (now_panel - timedelta(days=1)).strftime("%Y-%m-%d")
 
     if ptype == "cdr_token" or "primesms.site" in base or base.endswith("/api/messages/cdr"):
         target_url = base if base.endswith("/cdr") else base + "/api/messages/cdr"
@@ -509,17 +525,21 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
             "X-API-Token": panel["api_key"],
             "Authorization": f"Bearer {panel['api_key']}",
         }
-    elif ptype == "cdrs" or base.endswith("/cdrs") or "sevenonetel.com" in base:
-        target_url = base if base.endswith("/cdrs") else base + "/client/cdrs"
+    elif ptype == "cdrs" or base.endswith("/cdrs") or base.endswith("/client/cdrs") or "sevenonetel.com" in base:
+        target_url = base if (base.endswith("/cdrs") or base.endswith("/client/cdrs")) else base + "/client/cdrs"
         params = {
             "token": panel["api_key"],
-            "date_from": today_str,
+            "date_from": yesterday_str,
             "date_to": today_str,
-            "records": 50,
+            "records": 200,
             "start": 0,
         }
-        headers = {"Accept": "application/json"}
-    elif "/crapi/" in base or "/functions/" in base:
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {panel['api_key']}",
+            "token": panel["api_key"],
+        }
+    elif ptype == "crapi" or "/crapi/" in base or ptype == "custom" or "/functions/" in base:
         target_url = base
         params = {"token": panel["api_key"], "api_key": panel["api_key"]}
         headers = {
@@ -633,7 +653,7 @@ async def main():
 
     panels = load_panels()
     if not panels:
-        raise SystemExit("Set PANELS_JSON or PANEL_URLS + PANEL_KEYS")
+        raise SystemExit("Set panel URL/KEY env vars or PANELS_JSON")
 
     seen = load_seen()
     lock = asyncio.Lock()
