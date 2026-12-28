@@ -31,6 +31,7 @@ PANEL_TZ_OFFSET_HOURS = float(os.getenv("FORWARDER_PANEL_TZ_OFFSET_HOURS", "6"))
 BOOTSTRAP_SKIP = os.getenv("FORWARDER_BOOTSTRAP_SKIP", "0").strip().lower() in ("1", "true", "yes", "on")
 SEEN_FILE = os.getenv("FORWARDER_SEEN_FILE", "forwarder_seen.json").strip() or "forwarder_seen.json"
 SEEN_RETENTION_SEC = 86400 * 3
+CRAPI_RECORDS = max(1, int(os.getenv("CRAPI_RECORDS", "50")))
 
 
 def parse_chat_id(raw: str):
@@ -539,7 +540,11 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
             "Authorization": f"Bearer {panel['api_key']}",
             "token": panel["api_key"],
         }
-    elif ptype == "crapi" or "/crapi/" in base or ptype == "custom" or "/functions/" in base:
+    elif ptype == "crapi" or "/crapi/" in base:
+        target_url = base
+        params = {"token": panel["api_key"], "records": CRAPI_RECORDS}
+        headers = {"Accept": "application/json"}
+    elif ptype == "custom" or "/functions/" in base:
         target_url = base
         params = {"token": panel["api_key"], "api_key": panel["api_key"]}
         headers = {
