@@ -26,12 +26,13 @@ CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
 NUMBER_BOT_URL = os.getenv("NUMBER_BOT_URL", "").strip()
 
 POLL_SECONDS = max(5, int(os.getenv("FORWARDER_POLL_SECONDS", "8")))
-MAX_AGE_MIN = max(1, int(os.getenv("FORWARDER_MAX_AGE_MIN", "180")))
-PANEL_TZ_OFFSET_HOURS = float(os.getenv("FORWARDER_PANEL_TZ_OFFSET_HOURS", "6"))
+MAX_AGE_MIN = max(1, int(os.getenv("FORWARDER_MAX_AGE_MIN", "1440")))
+PANEL_TZ_OFFSET_HOURS = float(os.getenv("FORWARDER_PANEL_TZ_OFFSET_HOURS", "0"))
 BOOTSTRAP_SKIP = os.getenv("FORWARDER_BOOTSTRAP_SKIP", "0").strip().lower() in ("1", "true", "yes", "on")
 SEEN_FILE = os.getenv("FORWARDER_SEEN_FILE", "forwarder_seen.json").strip() or "forwarder_seen.json"
 SEEN_RETENTION_SEC = 86400 * 3
-CRAPI_RECORDS = max(1, int(os.getenv("CRAPI_RECORDS", "50")))
+RINZY_RECORDS = max(1, int(os.getenv("RINZY_RECORDS", os.getenv("CRAPI_RECORDS", "50"))))
+DEAD_PANEL_BACKOFF_SEC = max(60, int(os.getenv("FORWARDER_DEAD_BACKOFF_SEC", "300")))
 
 
 def parse_chat_id(raw: str):
@@ -61,13 +62,16 @@ def load_panels() -> list[dict]:
         ("SevenOneTel", "SEVEN_API_URL", "SEVEN_API_TOKEN", "cdrs"),
         ("IVASMS-1", "IVASMS1_API_URL", "IVASMS1_API_KEY", "default"),
         ("IVASMS-2", "IVASMS2_API_URL", "IVASMS2_API_KEY", "default"),
-        ("CRAPI-Stats", "CRAPI_API_URL", "CRAPI_API_KEY", "crapi"),
+        ("Rinzy", "RINZY_API_URL", "RINZY_API_KEY", "rinzy"),
         ("Agent-API", "AGENT_API_URL", "AGENT_API_KEY", "custom"),
         ("Lovable-SMS", "LOVABLE_API_URL", "LOVABLE_API_KEY", "custom"),
     ]
     for name, url_var, key_var, ptype in named_env_panels:
         url = os.getenv(url_var, "").strip().rstrip("/")
         key = os.getenv(key_var, "").strip()
+        if name == "Rinzy" and (not url or not key):
+            url = url or os.getenv("CRAPI_API_URL", "").strip().rstrip("/")
+            key = key or os.getenv("CRAPI_API_KEY", "").strip()
         if url and key:
             panels.append({"name": name, "base_url": url, "api_key": key, "type": ptype})
 
@@ -85,6 +89,8 @@ def load_panels() -> list[dict]:
                     url = str(item.get("url") or item.get("base_url") or "").strip().rstrip("/")
                     key = str(item.get("key") or item.get("api_key") or item.get("token") or "").strip()
                     name = str(item.get("name") or f"Panel-{idx}").strip()
+                    if name.lower() in ("crapi-stats", "crapi"):
+                        name = "Rinzy"
                     ptype = str(item.get("type") or "").strip().lower()
                     if url and key:
                         panels.append({"name": name, "base_url": url, "api_key": key, "type": ptype})
@@ -405,7 +411,7 @@ def is_fresh_today(received_at: str) -> bool:
     if dt_panel.date() != now_panel.date():
         return False
     age_min = (datetime.now(timezone.utc) - dt).total_seconds() / 60.0
-    return age_min >= -10.0 and age_min <= MAX_AGE_MIN
+    return age_min >= -15.0 and age_min <= MAX_AGE_MIN
 
 
 def build_fingerprint(panel_name: str, msg: dict) -> str:
@@ -540,9 +546,9 @@ async def fetch_panel_messages(session: aiohttp.ClientSession, panel: dict) -> l
             "Authorization": f"Bearer {panel['api_key']}",
             "token": panel["api_key"],
         }
-    elif ptype == "crapi" or "/crapi/" in base:
+    elif ptype in ("rinzy", "crapi") or "/crapi/" in base:
         target_url = base
-        params = {"token": panel["api_key"], "records": CRAPI_RECORDS}
+        params = {"token": panel["api_key"], "records": RINZY_RECORDS}
         headers = {"Accept": "application/json"}
     elif ptype == "custom" or "/functions/" in base:
         target_url = base
@@ -588,10 +594,12 @@ async def poll_single_panel(
 ):
     name = panel["name"]
     log.info("Polling started for panel: %s (%s)", name, panel["base_url"])
+    consecutive_errors = 0
 
     while True:
         try:
             msgs = await fetch_panel_messages(session, panel)
+            consecutive_errors = 0
             now_ts = int(datetime.now(timezone.utc).timestamp())
             forwarded = 0
 
@@ -644,6 +652,11 @@ async def poll_single_panel(
                 log.info("[%s] Sent %d OTP card(s)", name, forwarded)
 
         except Exception as e:
+            consecutive_errors += 1
+            if consecutive_errors >= 5:
+                log.warning("[%s] Unreachable (%s), backing off %ds", name, e, DEAD_PANEL_BACKOFF_SEC)
+                await asyncio.sleep(DEAD_PANEL_BACKOFF_SEC)
+                continue
             log.warning("[%s] Poll error: %s", name, e)
 
         await asyncio.sleep(POLL_SECONDS)
